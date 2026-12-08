@@ -47,7 +47,7 @@ class CrawlerConfig:
 
     # --- Queue / bloom keys ---
     redis_queue_key: str = "crawler:queue"
-    redis_active_workers_key: str = "crawler:active_workers"
+    redis_pending_key: str = "crawler:pending"  # jobs enqueued but not yet fully processed
     bloom_redis_key: str = "crawler:bloom"
 
     # --- Bloom filter tuning ---

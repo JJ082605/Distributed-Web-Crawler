@@ -48,12 +48,16 @@ class CrawlerPool:
                 print("[Pool] bloom_persist=False — clearing bloom filter and queue.")
                 await bloom.clear()
                 await redis.delete(cfg.redis_queue_key)
-                await redis.set(cfg.redis_active_workers_key, 0)
 
             # Seed initial URLs.
             for url in self.seed_urls:
                 job = json.dumps({"url": url, "depth": 0})
                 await redis.rpush(cfg.redis_queue_key, job)
+
+            # Pending-work counter: every queued job counts as pending until a
+            # worker has fully processed it (including enqueuing its children).
+            # The crawl is finished exactly when this reaches 0.
+            await redis.set(cfg.redis_pending_key, await redis.llen(cfg.redis_queue_key))
             print(f"[Pool] Seeded {len(self.seed_urls)} URL(s). Starting {cfg.num_workers} workers.")
 
             # Shared mutable state passed to all workers.
@@ -63,9 +67,6 @@ class CrawlerPool:
             pages_crawled: list[int] = [0]
             shutdown_event = asyncio.Event()
             robots = RobotsCache(user_agent=cfg.user_agent)
-
-            # Initialize the active-workers counter so idle detection works.
-            await redis.set(cfg.redis_active_workers_key, cfg.num_workers)
 
             workers = [
                 CrawlWorker(

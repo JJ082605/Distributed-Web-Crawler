@@ -28,10 +28,11 @@ class CrawlWorker:
       - per-domain locks and last-fetch timestamps (for rate limiting)
       - a mutable pages_crawled counter and a shutdown_event
 
-    Workers BLPOP from the shared Redis queue. Idle detection: when BLPOP
-    times out (queue empty), the worker decrements the active-workers counter
-    in Redis. If the counter reaches 0 AND the queue is still empty, it sets
-    the shutdown_event. Otherwise it re-increments and keeps waiting.
+    Workers BLPOP from the shared Redis queue. Termination: a pending-work
+    counter in Redis is incremented before each job is pushed and decremented
+    only after a popped job has been fully processed (children already
+    enqueued). When it reaches 0 the queue is empty and no worker can add more
+    work, so the worker that brought it to 0 sets the shutdown_event.
     """
 
     def __init__(
@@ -89,21 +90,12 @@ class CrawlWorker:
                 raw = await self.redis.blpop(self.config.redis_queue_key, timeout=2)
 
                 if raw is None:
-                    # Queue appears empty; check if crawl is truly finished.
-                    active = await self.redis.decr(
-                        self.config.redis_active_workers_key
-                    )
-                    # Brief grace period so any in-flight worker can finish
-                    # pushing its last batch of child URLs before we declare done.
-                    await asyncio.sleep(0.5)
-                    queue_len = await self.redis.llen(self.config.redis_queue_key)
-                    print(f"[Worker {self.id}] Queue empty. active_workers={active}, queue_len={queue_len}.")
-                    if active <= 0 and queue_len == 0:
-                        print(f"[Worker {self.id}] All workers idle and queue empty — signalling shutdown.")
-                        self.shutdown_event.set()
-                        return
-                    # Another worker is still active or added items; re-register.
-                    await self.redis.incr(self.config.redis_active_workers_key)
+                    # Queue empty; other workers may still be processing jobs
+                    # that will enqueue more. Done only when nothing is pending.
+                    pending = int(await self.redis.get(self.config.redis_pending_key) or 0)
+                    print(f"[Worker {self.id}] Queue empty. pending={pending}.")
+                    if pending <= 0:
+                        self._signal_done()
                     continue
 
                 try:
@@ -111,9 +103,15 @@ class CrawlWorker:
                     url: str = job["url"]
                     depth: int = job.get("depth", 0)
                 except (KeyError, json.JSONDecodeError, TypeError):
-                    continue
+                    job = None
 
-                await self._process_job(session, url, depth)
+                if job is not None:
+                    await self._process_job(session, url, depth)
+
+                # Mark this job done only after its children were enqueued.
+                pending = await self.redis.decr(self.config.redis_pending_key)
+                if pending <= 0:
+                    self._signal_done()
 
         print(f"[Worker {self.id}] Exiting (shutdown_event set).")
 
@@ -343,6 +341,13 @@ class CrawlWorker:
 
         return links
 
+    def _signal_done(self) -> None:
+        if not self.shutdown_event.is_set():
+            print(f"[Worker {self.id}] No pending work and queue empty — signalling shutdown.")
+            self.shutdown_event.set()
+
     async def _enqueue(self, url: str, depth: int) -> None:
         job = json.dumps({"url": url, "depth": depth})
+        # Count the job as pending BEFORE it becomes visible in the queue.
+        await self.redis.incr(self.config.redis_pending_key)
         await self.redis.rpush(self.config.redis_queue_key, job)
