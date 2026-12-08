@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 from urllib.parse import urlparse
 from urllib.robotparser import RobotFileParser
 
@@ -26,6 +27,9 @@ class RobotsCache:
         # Short name used for robots.txt agent matching: "GeneralCrawler/1.0" → "generalcrawler"
         self._short_agent = user_agent.split("/")[0].lower()
         self._cache: dict[str, RobotFileParser | None] = {}
+        # Crawl-delay per domain, parsed ourselves: the stdlib parser only
+        # accepts integer values and silently drops e.g. "Crawl-delay: 0.3".
+        self._delays: dict[str, float | None] = {}
         self._locks: dict[str, asyncio.Lock] = {}
 
     # ------------------------------------------------------------------
@@ -49,9 +53,9 @@ class RobotsCache:
         parser = await self._get(session, url)
         if parser is None:
             return None
-        delay = parser.crawl_delay(self._user_agent)
+        delay = self._delays.get(self._domain_key(url))
         if delay is not None:
-            return float(delay)
+            return delay
         # Request-rate is an older directive: N requests per M seconds → M/N s/request
         rate = parser.request_rate(self._user_agent)
         if rate is not None and rate.requests:
@@ -80,6 +84,46 @@ class RobotsCache:
         if robots_agent == "*":
             return True
         return robots_agent.lower() in self._short_agent
+
+    def _parse_crawl_delay(self, raw_text: str) -> float | None:
+        """
+        Return the Crawl-delay (int or float) of the group that applies to us.
+        Like the stdlib parser, a group naming our agent wins over "*".
+        """
+        specific: float | None = None
+        default: float | None = None
+        group_agents: list[str] = []
+        in_rules = False
+
+        for raw_line in raw_text.splitlines():
+            line = raw_line.split("#", 1)[0].strip()
+            if ":" not in line:
+                continue
+            key, value = (part.strip() for part in line.split(":", 1))
+            key = key.lower()
+            if key == "user-agent":
+                if in_rules:
+                    group_agents = []
+                    in_rules = False
+                group_agents.append(value)
+                continue
+            in_rules = True
+            if key != "crawl-delay":
+                continue
+            try:
+                delay = float(value)
+            except ValueError:
+                continue
+            if not math.isfinite(delay) or delay < 0:
+                continue
+            for agent in group_agents:
+                if agent == "*":
+                    if default is None:
+                        default = delay
+                elif self._agent_applies(agent) and specific is None:
+                    specific = delay
+
+        return specific if specific is not None else default
 
     async def _get(
         self, session: aiohttp.ClientSession, url: str
@@ -116,6 +160,7 @@ class RobotsCache:
                     parser = RobotFileParser(robots_url)
                     parser.parse(text.splitlines())
                     self._cache[domain_key] = parser
+                    self._delays[domain_key] = self._parse_crawl_delay(text)
                     self._log_robots(domain_key, parser, text)
                 else:
                     print(
@@ -134,7 +179,7 @@ class RobotsCache:
         self, domain_key: str, parser: RobotFileParser, raw_text: str
     ) -> None:
         """Print a summary of the robots.txt rules that apply to our user agent."""
-        delay = parser.crawl_delay(self._user_agent)
+        delay = self._delays.get(domain_key)
         rate = parser.request_rate(self._user_agent)
 
         disallowed: list[str] = []
