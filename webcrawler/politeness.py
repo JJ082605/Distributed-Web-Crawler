@@ -97,6 +97,11 @@ class RobotsCache:
 
         for raw_line in raw_text.splitlines():
             line = raw_line.split("#", 1)[0].strip()
+            if not raw_line.strip():
+                # Blank line ends the group, as in the stdlib parser.
+                group_agents = []
+                in_rules = False
+                continue
             if ":" not in line:
                 continue
             key, value = (part.strip() for part in line.split(":", 1))
@@ -107,6 +112,8 @@ class RobotsCache:
                     in_rules = False
                 group_agents.append(value)
                 continue
+            if key == "sitemap":
+                continue  # not part of any group
             in_rules = True
             if key != "crawl-delay":
                 continue

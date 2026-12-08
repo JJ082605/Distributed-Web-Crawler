@@ -49,9 +49,24 @@ async def _start_site(request_log: list[tuple[str, float]]):
 
 @pytest.fixture(autouse=True)
 def fake_redis(monkeypatch):
+    server = fakeredis.FakeServer()
     monkeypatch.setattr(
-        engine.aioredis, "from_url", lambda url, **kw: fakeredis.FakeAsyncRedis(**kw)
+        engine.aioredis,
+        "from_url",
+        lambda url, **kw: fakeredis.FakeAsyncRedis(server=server, **kw),
     )
+    return server
+
+
+def _pending_after_run(server: fakeredis.FakeServer) -> int:
+    async def get():
+        redis = fakeredis.FakeAsyncRedis(server=server)
+        try:
+            return int(await redis.get(CrawlerConfig().redis_pending_key) or 0)
+        finally:
+            await redis.aclose()
+
+    return asyncio.run(get())
 
 
 def _config(store: InMemoryStorage, **overrides) -> CrawlerConfig:
@@ -65,8 +80,10 @@ def _config(store: InMemoryStorage, **overrides) -> CrawlerConfig:
     return CrawlerConfig(**kw)
 
 
+# 1-2 workers happened to terminate under the old active-workers logic;
+# 3-4 reproduced the hang. All are kept as regression cases.
 @pytest.mark.parametrize("num_workers", [1, 2, 3, 4])
-def test_crawl_terminates_with_expected_pages(num_workers):
+def test_crawl_terminates_with_expected_pages(num_workers, fake_redis):
     async def main():
         log: list[tuple[str, float]] = []
         runner, base = await _start_site(log)
@@ -87,6 +104,32 @@ def test_crawl_terminates_with_expected_pages(num_workers):
     paths = sorted(p for p, _ in log)
     assert paths == ["/", "/a.html", "/b.html", "/c.html"]
     assert len(store.pages) == 4
+    assert _pending_after_run(fake_redis) == 0
+
+
+def test_crawl_finishes_when_storage_fn_raises(fake_redis):
+    def flaky_storage(url, body, metadata):
+        if url.endswith("/a.html"):
+            raise RuntimeError("disk full")
+        store.save(url, body, metadata)
+
+    store = InMemoryStorage()
+
+    async def main():
+        runner, base = await _start_site([])
+        try:
+            pool = CrawlerPool(
+                _config(store, num_workers=2, storage_fn=flaky_storage), [base + "/"]
+            )
+            await asyncio.wait_for(pool.run(), timeout=10)
+        finally:
+            await runner.cleanup()
+
+    asyncio.run(main())
+    # a.html failed to store (so its child c.html is never discovered); the
+    # crawl must still finish rather than wait forever on the leaked job.
+    assert sorted(p["url"].rsplit("/", 1)[1] for p in store.pages) == ["", "b.html"]
+    assert _pending_after_run(fake_redis) == 0
 
 
 def test_robots_crawl_delay_float_is_parsed():
@@ -110,6 +153,8 @@ def test_robots_crawl_delay_float_is_parsed():
         ("User-agent: *\nCrawl-delay: 5\n\nUser-agent: WebCrawler\nCrawl-delay: 0.5\n", 0.5),
         ("User-agent: OtherBot\nCrawl-delay: 9\n", None),
         ("User-agent: *\nCrawl-delay: soon\n", None),
+        ("User-agent: WebCrawler\n\nCrawl-delay: 5\n", None),
+        ("User-agent: WebCrawler\nSitemap: /s.xml\nUser-agent: OtherBot\nCrawl-delay: 4\n", 4.0),
     ],
 )
 def test_parse_crawl_delay_groups(robots_txt, expected):

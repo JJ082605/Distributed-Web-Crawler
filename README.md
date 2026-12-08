@@ -39,6 +39,9 @@ pip install -r requirements.txt
 
 # Optional — PDF link extraction
 pip install pymupdf
+
+# Tests (no Redis server needed; uses fakeredis)
+pip install -r requirements-dev.txt && pytest
 ```
 
 

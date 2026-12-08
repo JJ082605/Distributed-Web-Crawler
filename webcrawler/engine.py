@@ -56,7 +56,8 @@ class CrawlerPool:
 
             # Pending-work counter: every queued job counts as pending until a
             # worker has fully processed it (including enqueuing its children).
-            # The crawl is finished exactly when this reaches 0.
+            # The crawl is finished exactly when this reaches 0. SET (not INCRBY)
+            # assumes a single pool per queue, like the rest of this setup.
             await redis.set(cfg.redis_pending_key, await redis.llen(cfg.redis_queue_key))
             print(f"[Pool] Seeded {len(self.seed_urls)} URL(s). Starting {cfg.num_workers} workers.")
 

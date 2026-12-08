@@ -105,11 +105,15 @@ class CrawlWorker:
                 except (KeyError, json.JSONDecodeError, TypeError):
                     job = None
 
-                if job is not None:
-                    await self._process_job(session, url, depth)
-
-                # Mark this job done only after its children were enqueued.
-                pending = await self.redis.decr(self.config.redis_pending_key)
+                try:
+                    if job is not None:
+                        await self._process_job(session, url, depth)
+                except Exception as exc:
+                    # Log and keep the worker alive; the job still counts as done.
+                    print(f"[Worker {self.id}] Job failed for {url}: {exc!r}")
+                finally:
+                    # Mark this job done only after its children were enqueued.
+                    pending = await self.redis.decr(self.config.redis_pending_key)
                 if pending <= 0:
                     self._signal_done()
 
@@ -350,4 +354,8 @@ class CrawlWorker:
         job = json.dumps({"url": url, "depth": depth})
         # Count the job as pending BEFORE it becomes visible in the queue.
         await self.redis.incr(self.config.redis_pending_key)
-        await self.redis.rpush(self.config.redis_queue_key, job)
+        try:
+            await self.redis.rpush(self.config.redis_queue_key, job)
+        except Exception:
+            await self.redis.decr(self.config.redis_pending_key)
+            raise
