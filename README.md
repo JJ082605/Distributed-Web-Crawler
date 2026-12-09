@@ -67,8 +67,8 @@ Links are extracted from every fetched page, relevant or not, so the whole site 
 **Requirements:** Python 3.10+ and a Redis server (local, or any Redis URL you can reach).
 
 ```bash
-git clone https://github.com/JJ082605/Web_Crawler.git
-cd Web_Crawler
+git clone https://github.com/JJ082605/Distributed-Web-Crawler.git
+cd Distributed-Web-Crawler
 pip install -r requirements.txt
 ```
 
@@ -162,7 +162,7 @@ All options live in `CrawlerConfig` ([webcrawler/settings.py](webcrawler/setting
 ## 📁 Project layout
 
 ```
-Web_Crawler/
+Distributed-Web-Crawler/
 ├── webcrawler/
 │   ├── __init__.py        # Public API re-exports
 │   ├── settings.py        # CrawlerConfig dataclass: every tunable parameter
